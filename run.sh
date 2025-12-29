@@ -1,6 +1,13 @@
 #!/bin/bash
 # 3D Crack Detection Pipeline Runner
 # Usage: ./run.sh [1-8|all]
+#
+# Environment Variables:
+#   USE_CROP=1    Enable crop-based multi-scale inference (Phase 2)
+#
+# Examples:
+#   ./run.sh 2              # Standard YOLO inference
+#   USE_CROP=1 ./run.sh 2   # Crop-based inference
 
 set -e  # Exit on error
 
@@ -63,8 +70,17 @@ phase1() {
 }
 
 phase2() {
-    run_phase 2 "Phase 1: YOLO Inference" \
-        "python -m src.pipeline infer --config configs/simple.yaml"
+    # Build command with optional crop flag
+    local cmd="python -m src.pipeline infer --config configs/simple.yaml"
+
+    if [ "${USE_CROP}" = "1" ]; then
+        cmd="$cmd --use-crop"
+        print_info "🔬 Crop-based multi-scale inference ENABLED"
+    else
+        print_info "📷 Standard inference mode"
+    fi
+
+    run_phase 2 "Phase 1: YOLO Inference" "$cmd"
 }
 
 phase3() {
@@ -203,10 +219,16 @@ show_usage() {
     echo "  8     Phase 7: Inspection Report Generation"
     echo "  all   Run all phases sequentially"
     echo ""
+    echo "Environment Variables:"
+    echo "  USE_CROP=1    Enable crop-based multi-scale inference (Phase 2)"
+    echo ""
     echo "Examples:"
-    echo "  ./run.sh 1      # Run only Phase 0 (SFM)"
-    echo "  ./run.sh 5      # Run only Phase 4 (Upsampling)"
-    echo "  ./run.sh all    # Run complete pipeline"
+    echo "  ./run.sh 1                # Run only Phase 0 (SFM)"
+    echo "  ./run.sh 2                # Run Phase 1 (standard YOLO)"
+    echo "  USE_CROP=1 ./run.sh 2     # Run Phase 1 (crop-based YOLO)"
+    echo "  ./run.sh 5                # Run only Phase 4 (Upsampling)"
+    echo "  ./run.sh all              # Run complete pipeline"
+    echo "  USE_CROP=1 ./run.sh all   # Full pipeline with crop mode"
     echo ""
 }
 

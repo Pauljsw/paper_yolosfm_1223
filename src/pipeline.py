@@ -273,10 +273,20 @@ class Pipeline:
 
         return None
 
-    def run_detection(self, reinfer_mode: str = 'auto'):
-        """Stage 1: Run YOLO segmentation to produce mask JSON files."""
+    def run_detection(self, reinfer_mode: str = 'auto', use_crop: bool = False):
+        """
+        Stage 1: Run YOLO segmentation to produce mask JSON files.
+
+        Args:
+            reinfer_mode: 'on', 'off', or 'auto'
+            use_crop: Enable crop-based multi-scale inference
+        """
         logger.info("=" * 80)
         logger.info("Stage 1: YOLO Segmentation Inference")
+        if use_crop:
+            logger.info("Mode: Crop-based multi-scale inference")
+        else:
+            logger.info("Mode: Standard inference")
         logger.info("=" * 80)
 
         self._load_poses()
@@ -289,22 +299,31 @@ class Pipeline:
         if effective_mode == 'off':
             effective_mode = self.config.get('reinfer', {}).get('mode', 'auto')
 
-        self.run_yolo_inference(image_ids, effective_mode)
+        self.run_yolo_inference(image_ids, effective_mode, use_crop=use_crop)
 
-    def run_yolo_inference(self, image_ids: List[str], reinfer_mode: str):
-        """Execute YOLO segmentation inference for the provided image ids."""
+    def run_yolo_inference(self, image_ids: List[str], reinfer_mode: str, use_crop: bool = False):
+        """
+        Execute YOLO segmentation inference for the provided image ids.
 
+        Args:
+            image_ids: List of image identifiers
+            reinfer_mode: 'on', 'off', or 'auto'
+            use_crop: Enable crop-based inference
+        """
         if reinfer_mode == 'off':
             logger.info("Reinference mode is 'off'; skipping YOLO inference.")
             return
 
-        yolo_config = self.config.get('yolo')
+        yolo_config = self.config.get('yolo', {})
         if not yolo_config:
             logger.warning("YOLO configuration missing in config file; skipping inference.")
             return
 
         try:
-            from .yolo_inference import YOLOSegmenter
+            if use_crop:
+                from .yolo_inference import YOLOSegmenterWithCrop as SegmenterClass
+            else:
+                from .yolo_inference import YOLOSegmenter as SegmenterClass
         except ImportError as exc:
             logger.error("Failed to import YOLO inference utilities: %s", exc)
             return
@@ -353,17 +372,30 @@ class Pipeline:
             for class_name, rgb_color in self.colors.items():
                 bgr_colors[class_name] = [rgb_color[2], rgb_color[1], rgb_color[0]]  # RGB -> BGR
 
-            inferencer = YOLOSegmenter(
-                weights_path=str(weights_path),
-                class_names=self.class_names,
-                conf=yolo_config.get('conf', 0.25),
-                iou=yolo_config.get('iou', 0.45),
-                img_size=yolo_config.get('img_size', 1024),
-                device=yolo_config.get('device'),
-                max_det=yolo_config.get('max_det', 300),
-                visualization_dir=str(vis_dir),
-                colors=bgr_colors
-            )
+            # Common parameters
+            common_params = {
+                'weights_path': str(weights_path),
+                'class_names': self.class_names,
+                'conf': yolo_config.get('conf', 0.25),
+                'iou': yolo_config.get('iou', 0.45),
+                'img_size': yolo_config.get('img_size', 1024),
+                'device': yolo_config.get('device'),
+                'max_det': yolo_config.get('max_det', 300),
+                'visualization_dir': str(vis_dir),
+                'colors': bgr_colors
+            }
+
+            # Add crop-specific parameters
+            if use_crop:
+                crop_config = yolo_config.get('crop', {})
+                common_params.update({
+                    'use_crop': True,
+                    'crop_grid': tuple(crop_config.get('grid', [2, 2])),
+                    'merge_iou': crop_config.get('merge_iou', 0.5),
+                    'save_crop_viz': crop_config.get('save_viz', False)
+                })
+
+            inferencer = SegmenterClass(**common_params)
 
             for idx, (image_id, image_path, mask_path) in enumerate(images_to_process, start=1):
                 logger.info("[%d/%d] Running YOLO on %s", idx, len(images_to_process), image_path.name)
@@ -384,6 +416,8 @@ def main():
                        help='Path to configuration file')
     parser.add_argument('--reinfer', type=str, choices=['off', 'on', 'auto'], default='off',
                        help='Reinference mode for YOLO segmentation masks')
+    parser.add_argument('--use-crop', action='store_true',
+                       help='Enable crop-based multi-scale inference for improved fine-scale detection')
     parser.add_argument('--log-level', type=str, default='INFO',
                        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
                        help='Logging level')
@@ -420,7 +454,7 @@ def main():
 
         elif args.command == 'infer':
             reinfer_mode = args.reinfer if args.reinfer != 'off' else 'auto'
-            pipeline.run_detection(reinfer_mode=reinfer_mode)
+            pipeline.run_detection(reinfer_mode=reinfer_mode, use_crop=args.use_crop)
 
     except Exception as e:
         logger.error(f"Pipeline failed: {e}", exc_info=True)

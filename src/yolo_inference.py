@@ -265,4 +265,190 @@ class YOLOSegmenter:
         logger.debug("Saved %d masks to %s", len(masks), output_path)
 
 
-__all__ = ["YOLOSegmenter"]
+class YOLOSegmenterWithCrop(YOLOSegmenter):
+    """
+    Extended YOLO segmenter with crop-based multi-scale inference support.
+
+    Maintains full backward compatibility with YOLOSegmenter while adding
+    optional crop-based processing for improved fine-scale defect detection.
+    """
+
+    def __init__(
+        self,
+        weights_path: str,
+        class_names: Sequence[str],
+        conf: float = 0.25,
+        iou: float = 0.45,
+        img_size: int = 1024,
+        device: Optional[str] = None,
+        max_det: int = 300,
+        visualization_dir: Optional[str] = None,
+        colors: Optional[dict] = None,
+        # New parameters for crop mode
+        use_crop: bool = False,
+        crop_grid: Tuple[int, int] = (2, 2),
+        merge_iou: float = 0.5,
+        save_crop_viz: bool = False
+    ) -> None:
+        """
+        Initialize segmenter with optional crop support.
+
+        Args:
+            weights_path: Path to YOLO weights
+            class_names: List of class names
+            conf: Confidence threshold
+            iou: IoU threshold for YOLO NMS
+            img_size: YOLO input size
+            device: Device for inference
+            max_det: Maximum detections
+            visualization_dir: Optional visualization output directory
+            colors: Optional class colors
+            use_crop: Enable crop-based inference
+            crop_grid: (rows, cols) grid for cropping
+            merge_iou: IoU threshold for merging crop detections
+            save_crop_viz: Save crop boundary visualizations
+        """
+        # Initialize parent class
+        super().__init__(
+            weights_path=weights_path,
+            class_names=class_names,
+            conf=conf,
+            iou=iou,
+            img_size=img_size,
+            device=device,
+            max_det=max_det,
+            visualization_dir=visualization_dir,
+            colors=colors
+        )
+
+        # Crop-specific settings
+        self.use_crop = use_crop
+        self.crop_grid = crop_grid
+        self.merge_iou = merge_iou
+        self.save_crop_viz = save_crop_viz
+
+        if self.use_crop:
+            # Lazy import to avoid dependency if not using crop
+            from .crop_inference import ImageCropper, CropInferenceEngine
+            from .mask_merge import merge_class_aware
+
+            self.cropper = ImageCropper(grid_size=crop_grid)
+            self.crop_engine = CropInferenceEngine(
+                yolo_model=self.model,
+                cropper=self.cropper,
+                conf=conf,
+                iou=iou,
+                imgsz=img_size,
+                device=device
+            )
+            self.merge_func = merge_class_aware
+
+            logger.info(
+                f"Crop mode enabled: grid={crop_grid}, merge_iou={merge_iou}"
+            )
+        else:
+            logger.debug("Crop mode disabled (standard inference)")
+
+    def process_image(self, image_path: str, output_path: str) -> None:
+        """
+        Run inference on an image with optional crop processing.
+
+        Args:
+            image_path: Path to input image
+            output_path: Path to save masks JSON
+
+        Note:
+            Output format is identical to parent class regardless of crop mode,
+            ensuring seamless integration with downstream pipeline phases.
+        """
+        image_path = str(image_path)
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if self.use_crop:
+            self._process_with_crop(image_path, output_path)
+        else:
+            # Fall back to standard processing
+            super().process_image(image_path, output_path)
+
+    def _process_with_crop(self, image_path: str, output_path: Path) -> None:
+        """Process image using crop-based inference."""
+        import cv2
+
+        # Load image
+        image = cv2.imread(image_path)
+        if image is None:
+            logger.error(f"Failed to load image: {image_path}")
+            self._write_output(output_path, [], 0, 0)
+            return
+
+        height, width = image.shape[:2]
+
+        # Save crop visualization if requested
+        if self.save_crop_viz and self.visualization_dir:
+            from .crop_inference import visualize_crops
+            crops = self.cropper.create_crops(image)
+            crop_viz_path = self.visualization_dir / f"{Path(image_path).stem}_crops.png"
+            visualize_crops(image, crops, str(crop_viz_path))
+
+        # Run crop-based inference
+        detections, metadata = self.crop_engine.process_image(image)
+
+        logger.debug(
+            f"Crop inference for {image_path}: "
+            f"{metadata['n_crops']} crops, "
+            f"{metadata['total_detections']} raw detections"
+        )
+
+        # Merge overlapping detections
+        merged_detections, merge_stats = self.merge_func(
+            detections,
+            class_names=self.class_names,
+            iou_threshold=self.merge_iou,
+            image_shape=(height, width)
+        )
+
+        logger.info(
+            f"{image_path}: {len(detections)} detections → "
+            f"{len(merged_detections)} after NMS "
+            f"({len(detections) - len(merged_detections)} suppressed)"
+        )
+
+        # Convert to output format (same as parent class)
+        masks = []
+        for idx, det in enumerate(merged_detections):
+            class_id = det['class_id']
+
+            if class_id >= len(self.class_names):
+                logger.warning(
+                    f"Skipping detection with class_id {class_id} "
+                    f"(out of range for {len(self.class_names)} classes)"
+                )
+                continue
+
+            masks.append({
+                "class": self.class_names[class_id],
+                "class_id": class_id,
+                "score": det['score'],
+                "polygon": det['polygon'],
+                "instance_id": f"{Path(image_path).stem}_{idx:04d}",
+            })
+
+        # Save output (identical format to parent class)
+        self._write_output(output_path, masks, width, height)
+
+        # Save visualization if requested
+        if self.visualization_dir and len(masks) > 0:
+            vis_filename = Path(image_path).stem + ".png"
+            vis_path = self.visualization_dir / vis_filename
+            visualize_detections(
+                image_path,
+                masks,
+                self.class_names,
+                str(vis_path),
+                self.colors
+            )
+            logger.info(f"Saved visualization: {vis_path}")
+
+
+__all__ = ["YOLOSegmenter", "YOLOSegmenterWithCrop"]
