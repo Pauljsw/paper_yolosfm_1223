@@ -592,11 +592,12 @@ def overlay_masks_on_pointcloud(
     class_colors: Dict[str, Tuple[int, int, int]] = None,
     min_track_length: int = 2,
     vote_threshold: float = 0.5,
+    class_vote_threshold: float = 0.5,
     min_confidence: float = 0.25,
     filter_class: str = None
 ):
     """
-    Overlay YOLO masks on SFM point cloud with improved voting mechanism.
+    Overlay YOLO masks on SFM point cloud with 2-stage voting mechanism.
 
     Args:
         sparse_dir: COLMAP sparse/0 directory
@@ -606,9 +607,17 @@ def overlay_masks_on_pointcloud(
         crack_color: RGB color for crack points (default: red, kept for backward compatibility)
         class_colors: Dict of class_name -> RGB color. If None, uses crack_color for all.
         min_track_length: Minimum track length to include point
-        vote_threshold: Minimum ratio of views that must agree (default: 0.5 = majority)
+        vote_threshold: Stage 1 voting - minimum ratio of views detecting ANY defect (default: 0.5)
+        class_vote_threshold: Stage 2 voting - minimum ratio for class assignment (default: 0.5)
         min_confidence: Minimum YOLO confidence to consider (default: 0.25)
         filter_class: If specified, only process this class (e.g., 'crack'). If None, process all classes.
+
+    Voting Logic:
+        Stage 1: Check if (detected_views / total_views) >= vote_threshold
+                 If fails, point is classified as non-defect.
+        Stage 2: Among detected views, select class with most votes.
+                 Check if (class_votes / total_detected) >= class_vote_threshold
+                 If passes, assign that class. Otherwise, non-defect.
     """
     logger.info("=" * 80)
     logger.info("Point Cloud Mask Overlay")
@@ -653,9 +662,10 @@ def overlay_masks_on_pointcloud(
 
     logger.info(f"  Loaded {len(masks)} masks")
 
-    # Process each 3D point with voting mechanism
-    logger.info("Processing 3D points with voting...")
-    logger.info(f"  Vote threshold: {vote_threshold} (need {vote_threshold*100:.0f}% agreement)")
+    # Process each 3D point with 2-stage voting mechanism
+    logger.info("Processing 3D points with 2-stage voting...")
+    logger.info(f"  Stage 1 - Detection threshold: {vote_threshold} (need {vote_threshold*100:.0f}% views detecting defect)")
+    logger.info(f"  Stage 2 - Class threshold: {class_vote_threshold} (need {class_vote_threshold*100:.0f}% agreement on class)")
     logger.info(f"  Min confidence: {min_confidence}")
 
     xyz_list = []
@@ -732,43 +742,63 @@ def overlay_masks_on_pointcloud(
                     'uv': [float(pixel_xy[0]), float(pixel_xy[1])]  # 2D pixel coordinates
                 })
 
-        # Decision based on voting: select class with most votes
+        # 2-Stage Voting Logic
         if total_votes > 0 and class_votes:
-            # Find the class with most votes
-            best_class = max(class_votes.items(), key=lambda x: x[1])[0]
-            best_class_votes = class_votes[best_class]
-            best_class_confidences = class_confidences[best_class]
+            # Stage 1: Check if enough views detect ANY defect (any class)
+            total_detected_votes = sum(class_votes.values())
+            detection_ratio = total_detected_votes / total_votes
 
-            vote_ratio = best_class_votes / total_votes
-            avg_confidence = sum(best_class_confidences) / len(best_class_confidences)
-
-            is_defect = (vote_ratio >= vote_threshold and avg_confidence >= min_confidence)
-
-            # Collect statistics
+            # Collect statistics for all points with votes
             view_counts.append(total_votes)
-            if is_defect:
-                vote_counts.append(best_class_votes)
-                confidence_scores.append(avg_confidence)
 
-                # Store defect point with mapping info
-                crack_points_data.append({
-                    'point_id': int(point_id),
-                    'xyz': xyz.tolist(),
-                    'class': best_class,  # Add class information
-                    'source_masks': source_masks,
-                    'vote_ratio': vote_ratio,
-                    'avg_confidence': avg_confidence,
-                    'n_views': len(source_masks)
-                })
+            if detection_ratio >= vote_threshold:
+                # Stage 1 passed: This point is detected as defect by enough views
 
-                # Assign class-specific color
-                rgb = class_colors.get(best_class, crack_color)  # Fallback to crack_color
-                crack_count += 1
+                # Stage 2: Among detected views, select class with most votes
+                best_class = max(class_votes.items(), key=lambda x: x[1])[0]
+                best_class_votes = class_votes[best_class]
+                best_class_confidences = class_confidences[best_class]
 
+                class_ratio = best_class_votes / total_detected_votes
+                avg_confidence = sum(best_class_confidences) / len(best_class_confidences)
+
+                # Stage 2: Check if the dominant class has enough agreement
+                is_defect = (class_ratio >= class_vote_threshold and avg_confidence >= min_confidence)
+
+                if is_defect:
+                    vote_counts.append(best_class_votes)
+                    confidence_scores.append(avg_confidence)
+
+                    # Store defect point with mapping info
+                    crack_points_data.append({
+                        'point_id': int(point_id),
+                        'xyz': xyz.tolist(),
+                        'class': best_class,
+                        'source_masks': source_masks,
+                        'detection_ratio': detection_ratio,  # Stage 1 ratio
+                        'class_ratio': class_ratio,          # Stage 2 ratio
+                        'avg_confidence': avg_confidence,
+                        'n_views': len(source_masks),
+                        'total_votes': total_votes,
+                        'detected_votes': total_detected_votes
+                    })
+
+                    # Assign class-specific color
+                    rgb = class_colors.get(best_class, crack_color)
+                    crack_count += 1
+
+                    xyz_list.append(xyz)
+                    rgb_list.append(rgb)
+                else:
+                    # Stage 2 failed - not enough class agreement
+                    xyz_list.append(xyz)
+                    rgb_list.append(original_rgb)
+            else:
+                # Stage 1 failed - not enough detection
                 xyz_list.append(xyz)
-                rgb_list.append(rgb)
+                rgb_list.append(original_rgb)
         else:
-            # Not a defect - use original color
+            # No votes - use original color
             xyz_list.append(xyz)
             rgb_list.append(original_rgb)
 
@@ -949,7 +979,9 @@ if __name__ == '__main__':
     parser.add_argument('--min-track-length', type=int, default=2,
                        help='Minimum track length (default: 2)')
     parser.add_argument('--vote-threshold', type=float, default=0.5,
-                       help='Minimum vote ratio to mark as crack (default: 0.5 = majority)')
+                       help='Stage 1: Minimum ratio of views detecting ANY defect (default: 0.5)')
+    parser.add_argument('--class-vote-threshold', type=float, default=0.5,
+                       help='Stage 2: Minimum ratio for class assignment among detected views (default: 0.5)')
     parser.add_argument('--min-confidence', type=float, default=0.25,
                        help='Minimum YOLO confidence to consider (default: 0.25)')
     parser.add_argument('--log-level', default='INFO',
@@ -981,6 +1013,7 @@ if __name__ == '__main__':
             class_colors,
             args.min_track_length,
             args.vote_threshold,
+            args.class_vote_threshold,
             args.min_confidence
         )
 

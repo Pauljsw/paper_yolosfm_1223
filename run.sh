@@ -78,7 +78,7 @@ phase3() {
 }
 
 phase4() {
-    run_phase 4 "Phase 3: Point Cloud Overlay" \
+    run_phase 4 "Phase 3: Point Cloud Overlay (2-Stage Voting)" \
         "python -m src.point_cloud_overlay \
             --config configs/simple.yaml \
             --sparse-dir data/sfm/sparse/0 \
@@ -88,6 +88,7 @@ phase4() {
             --crack-color 255 0 0 \
             --min-track-length 2 \
             --vote-threshold 0.5 \
+            --class-vote-threshold 0.5 \
             --min-confidence 0.25 \
             --log-level INFO"
 }
